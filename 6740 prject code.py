@@ -1,3 +1,6 @@
+# Molly's original functions for pulling and caching data, 
+# with initial processing steps. 
+
 import json
 import time
 from collections import defaultdict
