@@ -18,5 +18,5 @@ SHOT_EVENTS = {"shot-on-goal", "goal"}
 
 MIN_FWD_TOI = 150          # season 5v5 minutes for a forward to be in the line analysis
 MIN_GAME_TOI = 180         # 5v5 seconds in a game for a forward-game to be a GMM data point
-N_LINES = 6                # k for the GMM (the proposal's choice); eigengap and BIC are printed to check it
+N_LINES = 4                # k for the GMM (the proposal's choice); eigengap and BIC are printed to check it
 MAX_K = 8                  # largest k tried for the eigengap and BIC
