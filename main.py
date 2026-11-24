@@ -59,46 +59,28 @@ print("\nPlots saved to figures/: gmm_k_checks.png, gmm_forward_games.png, gmm_m
 # GMM-identified top lines: line_names
 # Stats for each line in each game: line_games
 # Want a line plot, one line per unit, showing goals scored per 60 minutes in each game
+# what if we instead did the line plot with the top 4 lines from each individual games? No GMM clustering beforehand?
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from statsmodels.tsa.stattools import acf, adfuller
 import ruptures as rpt
 
-# 0. Helpers and lookups
-def unit_key(name):
-    """Order-independent key: 'Pastrnak - Marchand - Geekie' and 'Geekie-Marchand-Pastrnak' both map to the same tuple."""
-    return tuple(sorted(name.replace(" - ", "-").split("-")))
-# Note: this breaks if any Bruins forward's last name contains a hyphen.
-
 dates = results.set_index("game_id")["date"]          # game_id -> "YYYY-MM-DD"
 fwd = line_games[line_games["type"] == "F"].copy()    # forward trios only
-fwd["key"] = fwd["unit"].map(unit_key)
+pg = points.set_index(["game_id", "player_id"])[[f"line_{c}" for c in range(1, N_LINES + 1)]]
 
-# 1. Match each GMM line to its observed trio in each game
-gmm_map = {unit_key(name): c + 1 for c, name in enumerate(line_names)}
-fwd["gmm_line"] = fwd["key"].map(gmm_map)
-
-coverage = fwd.dropna(subset=["gmm_line"]).groupby("gmm_line")["toi"].sum() / 60
-print("Exact-match TOI (minutes) per GMM line:")
-print(coverage.round(1).to_string())
-
-# Fallback: majority assignment by player ids
-top_line = memberships["line"]  # index = player_id
-
-def majority_line(ids):
-    votes = [top_line.get(int(p)) for p in ids.split()]
-    votes = [v for v in votes if v is not None and not pd.isna(v)]
-    if not votes:
+def trio_line(game_id, ids):
+    try:
+        probs = pg.loc[[(game_id, int(p)) for p in ids.split()]].mean()
+    except KeyError:          # a trio member was under MIN_GAME_TOI that night
         return np.nan
-    line, n = pd.Series(votes).value_counts().iloc[0], None
-    best = pd.Series(votes).value_counts()
-    return best.index[0] if best.iloc[0] >= 2 else np.nan  # at least 2 of 3 players agree
+    return probs.values.argmax() + 1
 
-# Use this in place of the name match if coverage is poor:
-# fwd["gmm_line"] = fwd["ids"].map(majority_line)
+fwd["gmm_line"] = [trio_line(g, i) for g, i in zip(fwd["game_id"], fwd["ids"])]
+coverage = fwd.groupby("gmm_line")["toi"].sum() / 60
 
-# 2. Game-level 5v5 stats for each GMM line
+# Game-level 5v5 stats for each GMM line
 df = (fwd.dropna(subset=["gmm_line"])
          .groupby(["gmm_line", "game_id"])[["toi", "gf", "ga", "sf", "sa"]]
          .sum().reset_index())
@@ -108,12 +90,12 @@ df["game_date"] = pd.to_datetime(df["game_id"].map(dates))
 df["line"] = df["gmm_line"].astype(int).map(lambda c: line_names[c - 1])
 df = df.sort_values(["gmm_line", "game_date"])
 
-# 3. Plot: one line per GMM unit, goals per 60 by game
+# Plot: one line per GMM unit, goals per 60 by game
 fig, ax = plt.subplots(figsize=(12, 5))
 for c, name in enumerate(line_names, start=1):
     d = df[df["gmm_line"] == c]
     ax.plot(d["game_date"], d["gf60"], marker="o", ms=3, lw=1, label=f"Line {c}: {name}")
-    ax.plot(d["game_date"], d["gf60"].rolling(7, min_periods=3).mean(), lw=2.5, alpha=0.8)
+    #ax.plot(d["game_date"], d["gf60"].rolling(7, min_periods=3).mean(), lw=2.5, alpha=0.8)
 ax.set_ylabel("5v5 GF per 60")
 ax.set_title("Bruins forward lines: goals per 60 by game, 2025-26")
 ax.legend(fontsize=8)
@@ -123,47 +105,7 @@ fig.savefig(FIG_DIR / "ts_gf60_by_line.png", dpi=200)
 plt.show()
 plt.close(fig)
 
-rows = []
-for c, name in enumerate(line_names, start=1):
-    s = (df[df["gmm_line"] == c].set_index("game_date")["gf60"]).sort_index()
-    if len(s) < 20:
-        continue  # too few games for a reliable test
-    half = len(s) // 2
-    first, second = s.iloc[:half], s.iloc[half:]
-    acf_vals = acf(s.values, nlags=5, fft=False)
-    band = 1.96 / np.sqrt(len(s))
-    rows.append({
-        "line": f"Line {c}: {name}",
-        "n_games": len(s),
-        "mean_1st_half": first.mean(),
-        "mean_2nd_half": second.mean(),
-        "var_1st_half": first.var(),
-        "var_2nd_half": second.var(),
-        "adf_pvalue": adfuller(s.values, autolag="AIC")[1],
-        "acf_lag1": acf_vals[1],
-        "acf_sig_lag1": abs(acf_vals[1]) > band,
-    })
-
-stationarity = pd.DataFrame(rows).round(3)
-print(stationarity.to_string(index=False))
-
 #Step 5 - find the optimal line deployment in each stationary chunk of the season
-team = (fwd.groupby("game_id")[["gf", "toi"]].sum())
-team["game_date"] = pd.to_datetime(team.index.map(dates))
-team = team.sort_values("game_date")
-team["gf60"] = 3600 * team["gf"] / team["toi"]
-
-algo = rpt.Pelt(model="l2", min_size=8).fit(team["gf60"].values)
-bkps = algo.predict(pen=3 * np.log(len(team)) * team["gf60"].var())
-
-# Pelt returns the exclusive end index of each segment, so the new segment begins at the index itself
-break_dates = [team["game_date"].iloc[b] for b in bkps[:-1]]
-print("Candidate break dates:", [d.date() for d in break_dates])
-
-game_chunks = pd.DataFrame({"game_id": team.index, "game_date": team["game_date"].values})
-game_chunks["chunk"] = np.searchsorted(break_dates, game_chunks["game_date"], side="right") + 1
-game_chunks.to_csv(PROC_DIR / "game_chunks.csv", index=False)
-print(game_chunks["chunk"].value_counts().sort_index().to_string())
 
 #Step 6 - simulate 2025-26 season with optimized strategy
 
