@@ -3,7 +3,7 @@ import time
 import pandas as pd
 import requests
 
-from GLOBAL_VARIABLES import RAW_DIR, PROC_DIR, TEAM, SEASON
+from GLOBAL_VARIABLES import VERBOSE, RAW_DIR, PROC_DIR, TEAM, SEASON
 
 SCHEDULE_URL = f"https://api-web.nhle.com/v1/club-schedule-season/{TEAM}/{SEASON}"
 PBP_URL = "https://api-web.nhle.com/v1/gamecenter/{game_id}/play-by-play"
@@ -53,7 +53,7 @@ def fetch_all():
     for i, g in enumerate(games, 1):
         get_json(PBP_URL.format(game_id=g["id"]), f"pbp_{g['id']}")
         get_json(SHIFTS_URL.format(game_id=g["id"]), f"shifts_{g['id']}")
-        if i % 20 == 0:
+        if i % 20 == 0 and VERBOSE:
             print(f"  {i}/{len(games)} games ready")
     print(f"All {len(games)} regular-season games cached in data/raw")
     fetch_standings(games)

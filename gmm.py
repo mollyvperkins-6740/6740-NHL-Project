@@ -1,16 +1,7 @@
-import json
-import time
 from collections import defaultdict
 from itertools import combinations
-from pathlib import Path
-
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import requests
-from matplotlib.colors import LinearSegmentedColormap, to_rgb
-from matplotlib.patches import Patch
-from sklearn.decomposition import PCA
 from sklearn.mixture import GaussianMixture
 
 from GLOBAL_VARIABLES import MIN_FWD_TOI, MIN_GAME_TOI, SEED, MAX_K, N_LINES, PROC_DIR
