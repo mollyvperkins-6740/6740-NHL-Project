@@ -1,6 +1,6 @@
 from pathlib import Path
 
-VERBOSE = False
+VERBOSE = True
 
 PROJECT_DIR = Path(__file__).resolve().parent
 RAW_DIR = PROJECT_DIR / "data" / "raw"
