@@ -4,7 +4,7 @@ from nhl_api_tools import fetch_all
 from process_lines import build_all
 from gmm import run_gmm
 
-from GLOBAL_VARIABLES import VERBOSE, RAW_DIR, PROC_DIR, FIG_DIR, MIN_FWD_TOI, MIN_GAME_TOI, N_LINES
+from GLOBAL_VARIABLES import VERBOSE, RAW_DIR, PROC_DIR, FIG_DIR, MIN_FWD_TOI, MIN_GAME_TOI, N_LINES, OBJECTIVE
 
 for d in (RAW_DIR, PROC_DIR, FIG_DIR):
     d.mkdir(parents=True, exist_ok=True)
@@ -83,7 +83,7 @@ fwd = fwd_all.dropna(subset=["gmm_line"]).copy()
 fwd["gmm_line"] = fwd["gmm_line"].astype(int)
 
 # Game-by-game 5v5 goals and seconds per line (zero where the line did not play)
-per_line = (fwd.groupby(["gmm_line", "game_id"])[["gf", "toi"]].sum()
+per_line = (fwd.groupby(["gmm_line", "game_id"])[["gf", "ga", "toi"]].sum()
             .reindex(pd.MultiIndex.from_product([line_ids, all_games], names=["gmm_line", "game_id"]),
                      fill_value=0))
 
@@ -144,23 +144,33 @@ def chunk_of(c, idx):
 
 C = 10  # shrinkage pseudo-exposure in hours; tune by cross-validation
 
-# Shrunken GF/60 per (line, chunk), from training games only
-rate = {}
+# Shrunken GF/60 and GA/60 per (line, chunk), from training games only
+rate, rate_ga = {}, {}
 for c in line_ids:
     d = line_series(c, train)
     hrs = d["toi"].sum() / 3600
-    r0 = d["gf"].sum() / hrs if hrs > 0 else 0.0
     ch = chunk_of(c, np.arange(split))
-    for k in np.unique(ch):
-        mk = ch == k
-        rate[c, k] = (d["gf"].values[mk].sum() + C * r0) / (d["toi"].values[mk].sum() / 3600 + C)
+    for col, store in (("gf", rate), ("ga", rate_ga)):
+        r0 = d[col].sum() / hrs if hrs > 0 else 0.0
+        for k in np.unique(ch):
+            mk = ch == k
+            store[c, k] = (d[col].values[mk].sum() + C * r0) / (d["toi"].values[mk].sum() / 3600 + C)
 
 def game_rate(g, c):
     return rate[c, int(chunk_of(c, game_idx[g]))]
 
-# Team-average training rate for forward minutes outside the four modeled lines
+def game_rate_ga(g, c):
+    return rate_ga[c, int(chunk_of(c, game_idx[g]))]
+
+def objective_rate(g, c):
+    """Per-60 value of a minute for line c in game g under the chosen OBJECTIVE."""
+    return game_rate(g, c) - (game_rate_ga(g, c) if OBJECTIVE == "net" else 0.0)
+
+# Team-average training rates for forward minutes outside the four modeled lines
 tr = fwd_all[fwd_all["game_id"].isin(train_set)]
 r_other = tr["gf"].sum() / (tr["toi"].sum() / 3600)
+r_other_ga = tr["ga"].sum() / (tr["toi"].sum() / 3600)
+r_other_obj = r_other - (r_other_ga if OBJECTIVE == "net" else 0.0)
 
 # Per-game inputs: forward minutes pool, who dressed, and the per-player minutes cap
 pool = fwd_all.groupby("game_id")["toi"].sum() / 60                 # actual 5v5 forward minutes per game
@@ -171,6 +181,9 @@ ptoi = (fwd_all.assign(pid=fwd_all["ids"].str.split()).explode("pid")
 P_CAP = ptoi.quantile(0.95)                                         # most 5v5 minutes a forward can play
 dressed = ptoi.reset_index().groupby("game_id")["pid"].agg(set).to_dict()
 
+# Forward minutes outside the four modeled lines can't grow past what was really played that night
+other_cap = (pool - (fwd.groupby("game_id")["toi"].sum() / 60).reindex(pool.index, fill_value=0)).clip(lower=0)
+
 # Each regular belongs to exactly one line, his highest-membership line, so no player is duplicated
 line_players = {c: set(memberships.index[memberships["line"] == c]) for c in line_ids}
 
@@ -178,10 +191,14 @@ def optimize_game(g):
     prob = pulp.LpProblem(f"deploy_{g}", pulp.LpMaximize)
     # PuLP 4: variables are created by the problem
     m = {c: prob.add_variable(f"m_{c}", lowBound=0, upBound=float(P_CAP)) for c in line_ids}
-    m_other = prob.add_variable("m_other", lowBound=0)
+    # Other forwards keep their real minutes, plus whatever the four lines can't physically cover
+    # (e.g. a line's regulars were scratched)
+    line_room = sum(min(P_CAP, P_CAP * len(line_players[c] & dressed.get(g, set())) / 3) for c in line_ids)
+    m_other = prob.add_variable("m_other", lowBound=0,
+                                upBound=float(max(other_cap[g], pool[g] - line_room)))
 
-    # Objective: expected goals for
-    prob += (pulp.lpSum(game_rate(g, c) * m[c] for c in line_ids) + r_other * m_other) / 60
+    # Objective: expected goals for (OBJECTIVE = "gf") or expected goal differential (OBJECTIVE = "net")
+    prob += (pulp.lpSum(objective_rate(g, c) * m[c] for c in line_ids) + r_other_obj * m_other) / 60
 
     # Reallocate the game's actual 5v5 forward minutes
     prob += pulp.lpSum(m.values()) + m_other == float(pool[g])
@@ -233,15 +250,20 @@ def pooled(gf, sec):
     return gf / (sec / 3600) if sec > 0 else 0.0
 
 test_rate = {c: pooled(line_series(c, test)["gf"].sum(), line_series(c, test)["toi"].sum()) for c in line_ids}
+test_rate_ga = {c: pooled(line_series(c, test)["ga"].sum(), line_series(c, test)["toi"].sum()) for c in line_ids}
 te = fwd_all[fwd_all["game_id"].isin(test_set)]
 test_rate[0] = pooled(te["gf"].sum(), te["toi"].sum())
+test_rate_ga[0] = pooled(te["ga"].sum(), te["toi"].sum())
 
 t = opt[opt["game_id"].isin(test_set)].copy()
 t["test_rate"] = t["gmm_line"].map(test_rate)
-t["xgf_opt"] = t["test_rate"] * t["opt_min"] / 60
-t["xgf_act"] = t["test_rate"] * t["act_min"] / 60
+t["test_rate_ga"] = t["gmm_line"].map(test_rate_ga)
+for dep in ("opt", "act"):
+    t[f"xgf_{dep}"] = t["test_rate"] * t[f"{dep}_min"] / 60
+    t[f"xga_{dep}"] = t["test_rate_ga"] * t[f"{dep}_min"] / 60
 
 if VERBOSE:
+    print(f"\nStep 5 objective: {'GF - GA' if OBJECTIVE == 'net' else 'GF'}")
     print(f"\nP_CAP (95th pct forward 5v5 min per game): {P_CAP:.1f}")
     print("Line players:", {c: len(p) for c, p in line_players.items()})
     print(f"Max |optimized total - game pool| in minutes: {tot_diff:.4f}; capacity violations: {bad}")
@@ -250,13 +272,68 @@ if VERBOSE:
     print(f"Expected GF  optimized: {t['xgf_opt'].sum():.2f}   actual minutes: {t['xgf_act'].sum():.2f}")
     print(f"Realized actual GF on test games: {t['act_gf'].sum():.0f}")
     print(f"Held-out gain: {t['xgf_opt'].sum() - t['xgf_act'].sum():+.2f} goals")
+    print(f"Expected GA  optimized: {t['xga_opt'].sum():.2f}   actual minutes: {t['xga_act'].sum():.2f}")
+    print(f"Held-out goal-differential gain: "
+          f"{(t['xgf_opt'] - t['xga_opt']).sum() - (t['xgf_act'] - t['xga_act']).sum():+.2f} goals")
     print("\nMean minutes per game on test games (optimized vs actual):")
     print(t.groupby("gmm_line")[["opt_min", "act_min"]].mean().round(1).to_string())
 
 opt.to_csv(PROC_DIR / "optimal_minutes.csv", index=False)
 
 
-# Step 6 - simulate 2025-26 season with optimized deployment (not yet implemented)
+# ----------------------------------------------------------------------------------------------------------------------
+# Step 6 - simulate the 2025-26 season under actual and optimized deployment
 
+from simulate import line_rates, game_inputs, simulate_games, season_standings, hold_real
 
-# Step 7 - determine impact on final regular season standings (not yet implemented)
+sim_rates = line_rates(fwd_all)
+inp = game_inputs(results, fwd_all, opt, sim_rates)
+sims = simulate_games(inp)
+
+bos_act = sims["act"]["bos_pts"].sum(axis=0)
+bos_opt = sims["opt"]["bos_pts"].sum(axis=0)
+diff = bos_opt - bos_act
+is_test = (inp["split"] == "test").to_numpy()
+diff_test = sims["opt"]["bos_pts"][is_test].sum(axis=0) - sims["act"]["bos_pts"][is_test].sum(axis=0)
+
+if VERBOSE:
+    print("\nFull-season 5v5 line rates used in the simulation (line 0 = unlabeled trios):")
+    print(sim_rates.round(2).to_string())
+    print(f"\nRegulation goals, real: {inp['fixed_gf'].sum() + fwd_all['gf'].sum()}-"
+          f"{inp['fixed_ga'].sum() + fwd_all['ga'].sum()};  "
+          f"expected with actual minutes: {inp['fixed_gf'].sum() + inp['lam_f_act'].sum():.1f}-"
+          f"{inp['fixed_ga'].sum() + inp['lam_a_act'].sum():.1f};  "
+          f"with optimized minutes: {inp['fixed_gf'].sum() + inp['lam_f_opt'].sum():.1f}-"
+          f"{inp['fixed_ga'].sum() + inp['lam_a_opt'].sum():.1f}")
+    print(f"Simulated seasons: {len(diff):,} per deployment")
+    print(f"Bruins points  real: {results['result'].map({'W': 2, 'OTL': 1}).fillna(0).sum():.0f}   "
+          f"actual deployment: {bos_act.mean():.1f}   optimized: {bos_opt.mean():.1f}")
+    print(f"Points gained (optimized - actual), full season: {diff.mean():+.2f} "
+          f"(90% interval {np.percentile(diff, 5):+.0f} to {np.percentile(diff, 95):+.0f})")
+    print(f"Points gained, test half only ({is_test.sum()} games): {diff_test.mean():+.2f} "
+          f"(90% interval {np.percentile(diff_test, 5):+.0f} to {np.percentile(diff_test, 95):+.0f})")
+
+inp.to_csv(PROC_DIR / "sim_game_inputs.csv")
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Step 7 - impact on the final regular-season standings
+
+standings = pd.read_csv(PROC_DIR / "standings_final.csv")
+sim_summary, conf_table, real_seed = season_standings(sims, inp, results, standings)
+
+# Held-out version: the training half stays as it really happened, only the test half is simulated
+sims_test = hold_real(sims, inp, results, keep=~is_test)
+sim_summary_test, _, _ = season_standings(sims_test, inp, results, standings)
+
+if VERBOSE:
+    print(f"\nBruins real finish: {real_seed}")
+    print("\nBruins outcomes by deployment, whole season simulated:")
+    print(sim_summary.round(3).T.to_string())
+    print(f"\nBruins outcomes by deployment, first {(~is_test).sum()} games real and test half simulated:")
+    print(sim_summary_test.round(3).T.to_string())
+    print("\nConference standings, mean simulated points (whole season simulated):")
+    print(conf_table.to_string())
+
+sim_summary.to_csv(PROC_DIR / "sim_summary.csv")
+sim_summary_test.to_csv(PROC_DIR / "sim_summary_test_half.csv")
+conf_table.to_csv(PROC_DIR / "sim_conference_standings.csv")
